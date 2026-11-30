@@ -257,9 +257,9 @@ async def test_manager_connect_disconnect_and_missing_data_paths() -> None:
     manager._connections["existing"] = connected
     assert await manager.connect_device("key", 1, "existing")
 
-    stale = MagicMock(connected=False)
-    replacement = MagicMock(connect=AsyncMock(return_value=False))
-    manager._connections["failed"] = stale
+    replacement = MagicMock(
+        connect=AsyncMock(return_value=False), disconnect=AsyncMock()
+    )
     with patch.object(stream_manager, "WhiskerWebSocket", return_value=replacement):
         assert not await manager.connect_device("key", 1, "failed")
 
@@ -276,9 +276,9 @@ async def test_manager_connect_disconnect_and_missing_data_paths() -> None:
     active.disconnect.assert_awaited_once()
     assert "target" not in manager._credentials
 
-    reconnect.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await reconnect
+    connected.disconnect = AsyncMock()
+    await manager.disconnect_all()
+    assert reconnect.cancelled()
 
 
 @pytest.mark.asyncio
@@ -288,7 +288,9 @@ async def test_manager_reconnect_without_credentials_and_failed_attempt() -> Non
     await manager._reconnect_with_backoff("missing")
 
     manager._credentials["station"] = {"api_key": "key", "user_id": 1}
-    replacement = MagicMock(connect=AsyncMock(side_effect=[False, True]))
+    replacement = MagicMock(
+        connect=AsyncMock(side_effect=[False, True]), disconnect=AsyncMock()
+    )
     with (
         patch.object(stream_manager.asyncio, "sleep", AsyncMock()),
         patch.object(stream_manager.random, "uniform", return_value=0),
@@ -338,3 +340,105 @@ def test_manager_callbacks_and_sanitizer_defaults() -> None:
     assert quality == [reading]
     assert diagnostics == ["station"]
     assert stream_manager._sanitize_reconnect_reason("   ") == "unspecified"
+
+
+@pytest.mark.asyncio
+async def test_first_failure_retries_without_blocking_other_station() -> None:
+    """A pending connection is tracked once and does not hold up other stations."""
+    manager = stream_manager.WhiskerWebSocketManager(MagicMock())
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fail_first() -> bool:
+        first_started.set()
+        await release_first.wait()
+        return False
+
+    first = MagicMock(connect=AsyncMock(side_effect=fail_first), disconnect=AsyncMock())
+    other = MagicMock(connect=AsyncMock(return_value=True), disconnect=AsyncMock())
+    retry = MagicMock(connect=AsyncMock(return_value=True), disconnect=AsyncMock())
+    with (
+        patch.object(
+            stream_manager, "WhiskerWebSocket", side_effect=[first, other, retry]
+        ) as make_client,
+        patch.object(manager, "RECONNECT_MIN_DELAY", 0),
+    ):
+        manager.ensure_station("key", 1, "slow")
+        await first_started.wait()
+        first_task = manager._initial_tasks["slow"]
+        manager.ensure_station("key", 1, "slow")
+        manager.ensure_station("key", 1, "other")
+        await manager._initial_tasks["other"]
+        assert make_client.call_count == 2
+        assert not first_task.done()
+        assert manager._connections["other"] is other
+
+        release_first.set()
+        await first_task
+        await manager._reconnect_tasks["slow"]
+
+    assert manager._connections["slow"] is retry
+    first.disconnect.assert_awaited_once()
+    await manager.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_timeout_and_shutdown_clean_pending_connection() -> None:
+    """Connection deadlines and unloading both release in-flight transports."""
+    manager = stream_manager.WhiskerWebSocketManager(MagicMock())
+
+    async def hang() -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    transport = MagicMock(connect=AsyncMock(side_effect=hang), disconnect=AsyncMock())
+    credentials = {"api_key": "fixture-key", "user_id": 1}
+    with (
+        patch.object(stream_manager, "WhiskerWebSocket", return_value=transport),
+        patch.object(manager, "CONNECT_TIMEOUT", 0),
+    ):
+        assert not await manager._attempt_connect("slow", credentials)
+    transport.disconnect.assert_awaited_once()
+    assert not manager.is_station_managed("slow")
+
+    transport.reset_mock()
+    with patch.object(stream_manager, "WhiskerWebSocket", return_value=transport):
+        manager.ensure_station("key", 1, "slow")
+        await asyncio.sleep(0)
+        await manager.disconnect_all()
+    transport.disconnect.assert_awaited_once()
+    assert not manager.is_station_managed("slow")
+
+
+@pytest.mark.asyncio
+async def test_late_disconnect_and_samples_do_not_touch_new_socket() -> None:
+    """Old transport callbacks cannot clobber the station's new stream."""
+    manager = stream_manager.WhiskerWebSocketManager(MagicMock())
+    old = MagicMock(connect=AsyncMock(return_value=True), disconnect=AsyncMock())
+    new = MagicMock(connect=AsyncMock(return_value=True), disconnect=AsyncMock())
+    with (
+        patch.object(
+            stream_manager, "WhiskerWebSocket", side_effect=[old, new]
+        ) as make_client,
+        patch.object(manager, "RECONNECT_MIN_DELAY", 0),
+    ):
+        assert await manager.connect_device("key", 1, "station")
+        original = make_client.call_args.kwargs
+        original["on_disconnect"]("station", "old closed", True)
+        await manager._reconnect_tasks["station"]
+        current = make_client.call_args.kwargs
+
+    sample = VoltageData(datetime.now(UTC), 120, 121, 119, 4)
+    current["on_voltage_update"]("station", sample)
+    original["on_disconnect"]("station", "late duplicate", True)
+    original["on_voltage_update"](
+        "station", VoltageData(datetime.now(UTC), 130, 131, 129, 4)
+    )
+    original["on_health_update"]("station", stream_manager.StreamHealth.STOPPED)
+    assert manager._connections["station"] is new
+    assert manager.is_station_available("station")
+    assert manager.get_voltage_data("station") is sample
+    assert manager._reconnect_tasks == {}
+    await manager.disconnect_all()
+    old.disconnect.assert_awaited_once()
+    new.disconnect.assert_awaited_once()

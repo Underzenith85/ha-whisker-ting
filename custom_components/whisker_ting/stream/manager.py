@@ -35,6 +35,8 @@ class _StreamCredentials(TypedDict):
 class WhiskerWebSocketManager:
     """Manages WebSocket connections for multiple devices."""
 
+    CONNECT_TIMEOUT = 30
+
     # Reconnect settings
     RECONNECT_MIN_DELAY = 5
     RECONNECT_MAX_DELAY = 300  # 5 minutes max
@@ -67,6 +69,9 @@ class WhiskerWebSocketManager:
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
         self._reconnect_attempts: dict[str, int] = {}
         self._shutting_down = False
+        self._initial_tasks: dict[str, asyncio.Task[None]] = {}
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
+        self._retry_blocked: set[str] = set()
 
     def get_station_state(self, station_id: str) -> StationState:
         """Return the independently tracked state for a station."""
@@ -91,8 +96,11 @@ class WhiskerWebSocketManager:
     def is_station_managed(self, station_id: str) -> bool:
         """Return whether a station is connected or already reconnecting."""
         reconnect = self._reconnect_tasks.get(station_id)
-        return station_id in self._connections or (
-            reconnect is not None and not reconnect.done()
+        return (
+            station_id in self._connections
+            or station_id in self._initial_tasks
+            or station_id in self._retry_blocked
+            or (reconnect is not None and not reconnect.done())
         )
 
     def _set_station_state(self, station_id: str, state: StationState) -> None:
@@ -171,51 +179,132 @@ class WhiskerWebSocketManager:
             ),
         )
 
-    def _handle_disconnect(
-        self, station_id: str, reason: str, allow_reconnect: bool
-    ) -> None:
-        """Handle WebSocket disconnect - schedule reconnection."""
-        if self._shutting_down:
-            return
+    @staticmethod
+    async def _close(ws: WhiskerWebSocket) -> None:
+        """Contain transport failures during retirement or shutdown."""
+        try:
+            await ws.disconnect()
+        except (aiohttp.ClientError, TimeoutError):
+            _LOGGER.debug("Could not complete SignalR transport close")
 
-        diagnostics = self.get_station_diagnostics(station_id)
+    def _close_in_background(self, ws: WhiskerWebSocket) -> None:
+        """Close a retired socket outside its receive or ping task."""
+        task = asyncio.create_task(self._close(ws))
+        self._teardown_tasks.add(task)
+        task.add_done_callback(self._teardown_tasks.discard)
+
+    def _handle_disconnect(
+        self, station_id: str, ws: WhiskerWebSocket, reason: str, allow_reconnect: bool
+    ) -> None:
+        """Retire only the socket which owns the station."""
+        if self._shutting_down or self._connections.get(station_id) is not ws:
+            return
+        del self._connections[station_id]
+        self._close_in_background(ws)
         self._set_station_diagnostics(
             station_id,
             replace(
-                diagnostics,
+                self.get_station_diagnostics(station_id),
                 last_reconnect_reason=_sanitize_reconnect_reason(reason),
             ),
         )
-
-        # Remove old connection
-        if station_id in self._connections:
-            del self._connections[station_id]
         self._set_station_state(
-            station_id,
-            StationState(health=StreamHealth.NOT_RECEIVING),
+            station_id, StationState(health=StreamHealth.NOT_RECEIVING)
         )
-
         if not allow_reconnect:
-            _LOGGER.warning(
-                "SignalR server disabled reconnect for station %s: %s",
-                station_id,
-                reason,
-            )
+            self._retry_blocked.add(station_id)
             return
+        self._schedule_retry(station_id)
 
-        # Schedule reconnection
-        if (
-            station_id not in self._reconnect_tasks
-            or self._reconnect_tasks[station_id].done()
-        ):
+    def _schedule_retry(self, station_id: str) -> None:
+        """Give each station at most one background retry loop."""
+        if self._shutting_down or station_id in self._retry_blocked:
+            return
+        task = self._reconnect_tasks.get(station_id)
+        if task is None or task.done():
             self._reconnect_tasks[station_id] = asyncio.create_task(
                 self._reconnect_with_backoff(station_id)
             )
 
+    async def _attempt_connect(
+        self, station_id: str, creds: _StreamCredentials
+    ) -> bool:
+        """Own connect and callback lifetimes together, including during handshake."""
+
+        def voltage(station: str, data: VoltageData) -> None:
+            if self._connections.get(station) is ws:
+                self._handle_voltage_update(station, data)
+
+        def power_quality(station: str, data: PowerQualityData) -> None:
+            if self._connections.get(station) is ws:
+                self._handle_power_quality_update(station, data)
+
+        def health(station: str, value: StreamHealth) -> None:
+            if self._connections.get(station) is ws:
+                self._handle_health_update(station, value)
+
+        ws = WhiskerWebSocket(
+            session=self._session,
+            api_key=creds["api_key"],
+            user_id=creds["user_id"],
+            station_id=station_id,
+            on_voltage_update=voltage,
+            on_power_quality_update=power_quality,
+            on_disconnect=lambda station, reason, allow: self._handle_disconnect(
+                station, ws, reason, allow
+            ),
+            on_health_update=health,
+        )
+        self._connections[station_id] = ws
+        connected = False
+        try:
+            async with asyncio.timeout(self.CONNECT_TIMEOUT):
+                connected = await ws.connect()
+            if connected and self._connections.get(station_id) is ws:
+                state = self.get_station_state(station_id)
+                self._set_station_state(
+                    station_id,
+                    StationState(
+                        connected=True,
+                        subscribed=True,
+                        live=state.live,
+                        health=(
+                            StreamHealth.RECEIVING
+                            if state.live
+                            else StreamHealth.DELAYED
+                        ),
+                    ),
+                )
+                return True
+            return False
+        except TimeoutError:
+            _LOGGER.debug("SignalR connection timed out for station %s", station_id)
+            return False
+        finally:
+            if not connected and self._connections.get(station_id) is ws:
+                del self._connections[station_id]
+                self._set_station_state(
+                    station_id, StationState(health=StreamHealth.NOT_RECEIVING)
+                )
+                await self._close(ws)
+
+    def ensure_station(self, api_key: str, user_id: int, station_id: str) -> None:
+        """Start initial connection off the REST refresh path."""
+        if self._shutting_down or self.is_station_managed(station_id):
+            return
+
+        async def connect() -> None:
+            try:
+                await self.connect_device(api_key, user_id, station_id)
+            finally:
+                self._initial_tasks.pop(station_id, None)
+
+        self._initial_tasks[station_id] = asyncio.create_task(connect())
+
     async def _reconnect_with_backoff(self, station_id: str) -> None:
         """Reconnect to a station with exponential backoff."""
         try:
-            while not self._shutting_down:
+            while not self._shutting_down and station_id not in self._retry_blocked:
                 creds = self._credentials.get(station_id)
                 if creds is None:
                     _LOGGER.error(
@@ -259,29 +348,7 @@ class WhiskerWebSocketManager:
                         last_reconnect_utc=datetime.now(UTC),
                     ),
                 )
-                ws = WhiskerWebSocket(
-                    session=self._session,
-                    api_key=creds["api_key"],
-                    user_id=creds["user_id"],
-                    station_id=station_id,
-                    on_voltage_update=self._handle_voltage_update,
-                    on_power_quality_update=self._handle_power_quality_update,
-                    on_disconnect=self._handle_disconnect,
-                    on_health_update=self._handle_health_update,
-                )
-
-                if await ws.connect():
-                    self._connections[station_id] = ws
-                    state = self.get_station_state(station_id)
-                    self._set_station_state(
-                        station_id,
-                        StationState(
-                            connected=True,
-                            subscribed=True,
-                            live=state.live,
-                            health=state.health,
-                        ),
-                    )
+                if await self._attempt_connect(station_id, creds):
                     _LOGGER.info("Reconnected to station %s", station_id)
                     return
                 _LOGGER.warning(
@@ -298,70 +365,39 @@ class WhiskerWebSocketManager:
         station_id: str,
     ) -> bool:
         """Connect to a device's WebSocket stream."""
-        if station_id in self._connections:
-            connection = self._connections[station_id]
-            if connection.connected:
-                _LOGGER.debug("Already connected to station %s", station_id)
-                return True
-            self._connections.pop(station_id, None)
-
+        if self._shutting_down or station_id in self._retry_blocked:
+            return False
+        if (existing := self._connections.get(station_id)) is not None:
+            return existing.connected
         reconnect = self._reconnect_tasks.get(station_id)
         if reconnect is not None and not reconnect.done():
-            _LOGGER.debug("Already reconnecting to station %s", station_id)
             return False
 
-        # Store credentials for reconnection
-        self._credentials[station_id] = {
-            "api_key": api_key,
-            "user_id": user_id,
-        }
+        creds: _StreamCredentials = {"api_key": api_key, "user_id": user_id}
+        self._credentials[station_id] = creds
         self._reconnect_attempts[station_id] = 0
-
-        ws = WhiskerWebSocket(
-            session=self._session,
-            api_key=api_key,
-            user_id=user_id,
-            station_id=station_id,
-            on_voltage_update=self._handle_voltage_update,
-            on_power_quality_update=self._handle_power_quality_update,
-            on_disconnect=self._handle_disconnect,
-            on_health_update=self._handle_health_update,
-        )
-
-        if await ws.connect():
-            self._connections[station_id] = ws
-            state = self.get_station_state(station_id)
-            self._set_station_state(
-                station_id,
-                StationState(
-                    connected=True,
-                    subscribed=True,
-                    live=state.live,
-                    health=StreamHealth.DELAYED,
-                ),
-            )
+        if await self._attempt_connect(station_id, creds):
             return True
-        self._set_station_state(station_id, StationState())
+        self._schedule_retry(station_id)
         return False
 
     async def disconnect_all(self) -> None:
         """Disconnect all WebSocket connections."""
         self._shutting_down = True
 
-        # Cancel any pending reconnect tasks
-        for task in self._reconnect_tasks.values():
-            if not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        tasks = [*self._initial_tasks.values(), *self._reconnect_tasks.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._initial_tasks.clear()
         self._reconnect_tasks.clear()
 
-        # Disconnect all connections
-        for station_id, ws in list(self._connections.items()):
-            await ws.disconnect()
-            del self._connections[station_id]
+        connections = list(self._connections.values())
+        self._connections.clear()
+        await asyncio.gather(
+            *(self._close(ws) for ws in connections), *self._teardown_tasks
+        )
+        self._retry_blocked.clear()
         self._station_states.clear()
         self._station_diagnostics.clear()
         self._voltage_data.clear()
@@ -370,20 +406,18 @@ class WhiskerWebSocketManager:
 
     async def disconnect_device(self, station_id: str) -> None:
         """Disconnect a specific device."""
-        # Cancel any pending reconnect
-        if station_id in self._reconnect_tasks:
-            task = self._reconnect_tasks[station_id]
-            if not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            del self._reconnect_tasks[station_id]
-
-        if station_id in self._connections:
-            await self._connections[station_id].disconnect()
-            del self._connections[station_id]
+        self._retry_blocked.add(station_id)
+        tasks = [
+            task
+            for registry in (self._initial_tasks, self._reconnect_tasks)
+            if (task := registry.pop(station_id, None)) is not None
+        ]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if (ws := self._connections.pop(station_id, None)) is not None:
+            await self._close(ws)
+        self._retry_blocked.discard(station_id)
         self._station_states.pop(station_id, None)
         self._station_diagnostics.pop(station_id, None)
         self._voltage_data.pop(station_id, None)

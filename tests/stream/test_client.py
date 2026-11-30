@@ -251,15 +251,22 @@ def test_close_transitions_and_notifies_exactly_once() -> None:
     asyncio.run(scenario())
 
 
-def test_server_close_can_disable_manager_reconnect() -> None:
+@pytest.mark.asyncio
+async def test_server_close_can_disable_manager_reconnect() -> None:
     """The manager honors the structured Close allow-reconnect flag."""
     manager = stream_manager.WhiskerWebSocketManager(object())
-    manager._connections["ABC123"] = object()
+    client = MagicMock(disconnect=AsyncMock())
+    manager._connections["ABC123"] = client
 
-    manager._handle_disconnect("ABC123", "server closed the SignalR connection", False)
+    manager._handle_disconnect(
+        "ABC123", client, "server closed the SignalR connection", False
+    )
 
     assert "ABC123" not in manager._connections
     assert manager._reconnect_tasks == {}
+    assert manager.is_station_managed("ABC123")
+    await manager.disconnect_all()
+    client.disconnect.assert_awaited_once()
 
 
 def test_manager_reconnect_uses_exponential_backoff() -> None:
@@ -272,14 +279,18 @@ def test_manager_reconnect_uses_exponential_backoff() -> None:
         replacement = MagicMock()
         replacement.connect = AsyncMock(return_value=True)
         sleep = AsyncMock()
+        original = MagicMock(disconnect=AsyncMock())
+        manager._connections["ABC123"] = original
 
         with (
             patch.object(stream_manager.asyncio, "sleep", sleep),
             patch.object(stream_manager.random, "uniform", return_value=2),
             patch.object(stream_manager, "WhiskerWebSocket", return_value=replacement),
         ):
-            manager._handle_disconnect("ABC123", "transport closed", True)
-            await manager._reconnect_tasks["ABC123"]
+            manager._handle_disconnect("ABC123", original, "transport closed", True)
+            await asyncio.gather(
+                manager._reconnect_tasks["ABC123"], *manager._teardown_tasks
+            )
 
         sleep.assert_awaited_once_with(22)
         assert manager._reconnect_attempts["ABC123"] == 3
@@ -303,7 +314,7 @@ def test_multi_device_station_state_is_independent() -> None:
                 (station, live)
             ),
         )
-        clients = [MagicMock(connected=True), MagicMock(connected=True)]
+        clients = [MagicMock(connected=True, disconnect=AsyncMock()) for _ in range(2)]
         for client in clients:
             client.connect = AsyncMock(return_value=True)
 
@@ -317,7 +328,8 @@ def test_multi_device_station_state_is_independent() -> None:
         assert not manager.is_station_available("STATION-B")
 
         manager._handle_voltage_update("STATION-B", reading)
-        manager._handle_disconnect("STATION-A", "stale", False)
+        manager._handle_disconnect("STATION-A", clients[0], "stale", False)
+        await asyncio.gather(*manager._teardown_tasks)
         assert not manager.is_station_available("STATION-A")
         assert manager.is_station_available("STATION-B")
         assert availability == [
@@ -329,7 +341,10 @@ def test_multi_device_station_state_is_independent() -> None:
     asyncio.run(scenario())
 
 
-def test_station_diagnostics_are_independent_bounded_and_lifecycle_scoped() -> None:
+@pytest.mark.asyncio
+async def test_station_diagnostics_are_independent_bounded_and_lifecycle_scoped() -> (
+    None
+):
     """Samples and sanitized reconnect details remain isolated by station."""
     updates: list[str] = []
     manager = stream_manager.WhiskerWebSocketManager(
@@ -339,8 +354,11 @@ def test_station_diagnostics_are_independent_bounded_and_lifecycle_scoped() -> N
     manager._handle_voltage_update(
         "STATION-A", websocket.VoltageData(sample_time, 120, 121, 119, 4)
     )
+    client = MagicMock(disconnect=AsyncMock())
+    manager._connections["STATION-B"] = client
     manager._handle_disconnect(
         "STATION-B",
+        client,
         "token=secret " + "x" * 300,
         False,
     )
@@ -355,7 +373,7 @@ def test_station_diagnostics_are_independent_bounded_and_lifecycle_scoped() -> N
     assert len(second.last_reconnect_reason) <= 160
     assert updates == ["STATION-A", "STATION-B"]
 
-    asyncio.run(manager.disconnect_all())
+    await manager.disconnect_all()
     assert manager.get_station_diagnostics("STATION-A").last_sample_utc is None
 
 
@@ -367,9 +385,12 @@ def test_duplicate_disconnect_schedules_one_reconnect_task() -> None:
         reconnect = AsyncMock()
         manager._reconnect_with_backoff = reconnect
 
-        manager._handle_disconnect("ABC123", "stale", True)
+        original = MagicMock(disconnect=AsyncMock())
+        manager._connections["ABC123"] = original
+        manager._handle_disconnect("ABC123", original, "stale", True)
         task = manager._reconnect_tasks["ABC123"]
-        manager._handle_disconnect("ABC123", "transport", True)
+        manager._handle_disconnect("ABC123", original, "transport", True)
+        await asyncio.gather(*manager._teardown_tasks)
 
         assert manager._reconnect_tasks["ABC123"] is task
         await task
