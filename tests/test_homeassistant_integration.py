@@ -737,6 +737,44 @@ async def test_coordinator_handlers_cover_absent_data_and_all_quality_metrics(
 
 
 @pytest.mark.asyncio
+async def test_coordinator_publishes_rest_while_stream_is_connecting(
+    hass: HomeAssistant,
+) -> None:
+    """REST hazard snapshots stay available while live transport is pending."""
+    station = "SERIAL-001"
+    device = DeviceState(station, "Fixture device", "FireSensor", 1, station_id=station)
+    client = MagicMock(api_key="fixture-api-key", user_id=42)
+    client.get_all_device_states = AsyncMock(return_value={station: device})
+    client.get_frozen_pipe_data = AsyncMock(return_value=FrozenPipeData())
+    client.get_event_history = AsyncMock(return_value=[])
+    started = asyncio.Event()
+
+    async def connect() -> bool:
+        started.set()
+        await asyncio.Event().wait()
+        return False
+
+    socket = MagicMock(connect=AsyncMock(side_effect=connect), disconnect=AsyncMock())
+    with patch(
+        "custom_components.whisker_ting.stream.manager.WhiskerWebSocket",
+        return_value=socket,
+    ):
+        coordinator = WhiskerDataUpdateCoordinator(hass, client, MagicMock())
+        try:
+            await asyncio.wait_for(coordinator.async_refresh(), timeout=1)
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(coordinator.async_refresh(), timeout=1)
+            assert coordinator.last_update_success
+            assert coordinator.data[station].rest_health == "healthy"
+            assert not coordinator.is_realtime_available(station)
+            socket.connect.assert_awaited_once()
+        finally:
+            await coordinator.async_shutdown()
+
+    socket.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_coordinator_websocket_skip_empty_credentials(
     hass: HomeAssistant,
 ) -> None:
@@ -874,41 +912,3 @@ async def test_setup_entry_connection_failures_and_migration_options(
             pytest.raises(expected),
         ):
             await async_setup_entry(hass, entry)
-
-
-@pytest.mark.asyncio
-async def test_coordinator_publishes_rest_while_stream_is_connecting(
-    hass: HomeAssistant,
-) -> None:
-    """REST hazard snapshots stay available while live transport is pending."""
-    station = "SERIAL-001"
-    device = DeviceState(station, "Fixture device", "FireSensor", 1, station_id=station)
-    client = MagicMock(api_key="fixture-api-key", user_id=42)
-    client.get_all_device_states = AsyncMock(return_value={station: device})
-    client.get_frozen_pipe_data = AsyncMock(return_value=FrozenPipeData())
-    client.get_event_history = AsyncMock(return_value=[])
-    started = asyncio.Event()
-
-    async def connect() -> bool:
-        started.set()
-        await asyncio.Event().wait()
-        return False
-
-    socket = MagicMock(connect=AsyncMock(side_effect=connect), disconnect=AsyncMock())
-    with patch(
-        "custom_components.whisker_ting.stream.manager.WhiskerWebSocket",
-        return_value=socket,
-    ):
-        coordinator = WhiskerDataUpdateCoordinator(hass, client, MagicMock())
-        try:
-            await asyncio.wait_for(coordinator.async_refresh(), timeout=1)
-            await asyncio.wait_for(started.wait(), timeout=1)
-            await asyncio.wait_for(coordinator.async_refresh(), timeout=1)
-            assert coordinator.last_update_success
-            assert coordinator.data[station].rest_health == "healthy"
-            assert not coordinator.is_realtime_available(station)
-            socket.connect.assert_awaited_once()
-        finally:
-            await coordinator.async_shutdown()
-
-    socket.disconnect.assert_awaited_once()
