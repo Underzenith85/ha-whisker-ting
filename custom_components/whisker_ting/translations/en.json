@@ -130,6 +130,34 @@
         "name": "Device online"
       }
     },
+    "event": {
+      "alerts": {
+        "name": "Alerts",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "power_outage": "Power outage",
+              "power_restored": "Power restored",
+              "generator_on": "Generator started",
+              "generator_off": "Generator stopped",
+              "voltage_sag": "Voltage sag",
+              "voltage_swell": "Voltage swell",
+              "no_grounding": "No grounding",
+              "grounding_restored": "Grounding restored",
+              "power_quality_problem": "Power-quality problem",
+              "power_quality_restored": "Power quality restored",
+              "high_temperature": "High temperature",
+              "low_temperature": "Low temperature",
+              "fire_event": "Fire event",
+              "utility_fire_event": "Utility-fire event",
+              "device_online": "Device online",
+              "device_offline": "Device offline",
+              "unknown": "Other alert"
+            }
+          }
+        }
+      }
+    },
     "sensor": {
       "voltage": {
         "name": "Current voltage"

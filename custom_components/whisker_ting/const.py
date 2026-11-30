@@ -46,4 +46,4 @@ DEVICE_TYPE_FIRE_SENSOR = "FireSensor"
 HAZARD_STATUS_REVIEWED_NOT_FIRE = "ReviewedNotFire"
 
 # Platforms
-PLATFORMS = ["binary_sensor", "sensor"]
+PLATFORMS = ["binary_sensor", "event", "sensor"]
