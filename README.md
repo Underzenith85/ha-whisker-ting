@@ -186,6 +186,24 @@ activates or clears a condition. Voltage sag and swell are represented as an enu
 timestamps rather than a durable fault because the service data does not provide a
 corresponding normal transition.
 
+### Alerts event entity
+
+The **Alerts** event entity on each Ting sensor fires when the integration
+discovers a new device notification during REST polling. It does not replay
+startup history, modify notifications in Ting, or send notifications on its
+own. Site-wide events without an explicit sensor association remain on their
+existing site entities.
+
+To automate on an outage, use a state trigger for the Alerts entity without
+limiting it to the `event_type` attribute, then check that `event_type` is
+`power_outage` and that either `notification_id` or `source_timestamp` differs
+from the previous state. That allows repeated outage alerts and separate
+notifications with equal timestamps to trigger independently, while ignoring
+availability changes. `source_timestamp` is the time reported by Ting, not the
+time Home Assistant discovered the alert. Unrecognized event types use
+`unknown` and retain their original type in `raw_event_type`. Keep the official
+Ting app and notifications enabled; this is not an emergency alert channel.
+
 ## Latest-event attributes
 
 When notification history is available, the latest-event sensor can expose:
