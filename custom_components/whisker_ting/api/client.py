@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
 
-from ..auth import AuthenticationError, WhiskerAuth
+from ..auth import AuthenticationError, AuthenticationUnavailableError, WhiskerAuth
 from ..const import (
     API_BASE_URL,
     API_FROZEN_PIPE_HISTORY_ENDPOINT,
@@ -77,12 +77,14 @@ class WhiskerApiClient:
         refresh_token: str | None = None,
         user_id: int | None = None,
         api_key: str | None = None,
+        on_refresh_token_rotated: Callable[[str, str], None] | None = None,
     ) -> None:
         """Initialize the API client."""
         self._session = session
         self._username = username
         self._password = password
         self._auth = WhiskerAuth(session)
+        self._on_refresh_token_rotated = on_refresh_token_rotated
 
         # Token storage
         self._access_token: str | None = None
@@ -178,6 +180,8 @@ class WhiskerApiClient:
 
             _LOGGER.debug("Authentication successful, user_id=%s", self._user_id)
 
+        except AuthenticationUnavailableError as err:
+            raise WhiskerConnectionError(str(err)) from err
         except AuthenticationError as err:
             raise WhiskerAuthError(str(err)) from err
 
@@ -187,7 +191,13 @@ class WhiskerApiClient:
         if self._refresh_token is None:
             raise WhiskerAuthError("No refresh token is available")
         try:
-            result = await self._auth.refresh_tokens(self._refresh_token)
+            previous_token = self._refresh_token
+            result = await self._auth.refresh_tokens(previous_token)
+            replacement_token = result.get("RefreshToken", previous_token)
+            if replacement_token != previous_token:
+                if self._on_refresh_token_rotated is not None:
+                    self._on_refresh_token_rotated(previous_token, replacement_token)
+                self._refresh_token = replacement_token
 
             self._access_token = result["AccessToken"]
             self._id_token = result.get("IdToken", self._id_token)
@@ -197,6 +207,8 @@ class WhiskerApiClient:
 
             _LOGGER.debug("Access token refreshed")
 
+        except AuthenticationUnavailableError as err:
+            raise WhiskerConnectionError(str(err)) from err
         except AuthenticationError as err:
             raise WhiskerAuthError(str(err)) from err
 

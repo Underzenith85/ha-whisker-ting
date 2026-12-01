@@ -62,6 +62,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     password = entry.data.get(CONF_PASSWORD)
     scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
 
+    def persist_rotated_refresh_token(previous_token: str, replacement: str) -> None:
+        # Save immediately: a later Ting API failure must not lose a rotated token.
+        # Don't replace credentials from a concurrently completed reauth flow.
+        if entry.data.get(CONF_REFRESH_TOKEN) == previous_token:
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_REFRESH_TOKEN: replacement}
+            )
+
     session = async_get_clientsession(hass)
     client = WhiskerApiClient(
         session,
@@ -70,6 +78,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         refresh_token=entry.data.get(CONF_REFRESH_TOKEN),
         user_id=entry.data.get(CONF_USER_ID),
         api_key=entry.data.get(CONF_API_KEY),
+        on_refresh_token_rotated=persist_rotated_refresh_token,
     )
 
     # Test the connection

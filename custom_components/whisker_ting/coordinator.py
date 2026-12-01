@@ -177,7 +177,7 @@ class WhiskerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, DeviceState]]
                 self._schedule_stream_listener_update()
                 break
 
-    async def _connect_websocket(self, data: dict[str, DeviceState]) -> None:
+    def _connect_websocket(self, data: dict[str, DeviceState]) -> None:
         """Connect to WebSocket for real-time updates."""
         if self._ws_manager is None:
             self._ws_manager = WhiskerWebSocketManager(
@@ -200,29 +200,13 @@ class WhiskerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, DeviceState]]
             _LOGGER.debug("No api_key or user_id, skipping WebSocket connection")
             return
 
-        # Connect to each device's WebSocket stream
-        for device_id, device_state in data.items():
-            if device_state.station_id and not self._ws_manager.is_station_managed(
-                device_state.station_id
-            ):
-                try:
-                    connected = await self._ws_manager.connect_device(
-                        api_key=api_key,
-                        user_id=user_id,
-                        station_id=device_state.station_id,
-                    )
-                    if connected:
-                        _LOGGER.info(
-                            "Connected to WebSocket for device %s (station %s)",
-                            device_id,
-                            device_state.station_id,
-                        )
-                except Exception as err:
-                    _LOGGER.warning(
-                        "Failed to connect WebSocket for device %s: %s",
-                        device_id,
-                        err,
-                    )
+        for device_state in data.values():
+            if device_state.station_id:
+                self._ws_manager.ensure_station(
+                    api_key=api_key,
+                    user_id=user_id,
+                    station_id=device_state.station_id,
+                )
 
     async def async_shutdown(self) -> None:
         """Shutdown the coordinator."""
@@ -239,7 +223,7 @@ class WhiskerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, DeviceState]]
             data = await self._async_collect_rest_data()
             self._merge_retained_state(data)
             self._mark_update_successful()
-            await self._async_sync_stream_state(data)
+            self._sync_stream_state(data)
             self._evaluate_repairs(data)
             return data
         except WhiskerAuthError as err:
@@ -336,19 +320,11 @@ class WhiskerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, DeviceState]]
             _LOGGER.info("Connection to Whisker Ting API restored")
         self._last_update_success = True
 
-    async def _async_sync_stream_state(self, data: dict[str, DeviceState]) -> None:
-        """Connect streams, await initial samples, and copy live state."""
-        await self._connect_websocket(data)
+    def _sync_stream_state(self, data: dict[str, DeviceState]) -> None:
+        """Schedule stream setup and copy available state without awaiting I/O."""
+        self._connect_websocket(data)
         if self._ws_manager is None:
             return
-        wait_tasks = [
-            self._ws_manager.wait_for_data(device.station_id, timeout=5.0)
-            for device in data.values()
-            if device.station_id
-            and self._ws_manager.is_station_managed(device.station_id)
-        ]
-        if wait_tasks:
-            await asyncio.gather(*wait_tasks)
         for device in data.values():
             if device.station_id:
                 self._apply_stream_state(device, device.station_id)
