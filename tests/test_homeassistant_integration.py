@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from homeassistant.config_entries import SOURCE_USER
@@ -489,7 +489,7 @@ def test_only_realtime_entities_become_unavailable_on_stream_loss() -> None:
 async def test_coordinator_connects_stream_once_and_disconnects_on_shutdown(
     hass: HomeAssistant,
 ) -> None:
-    """Repeated REST updates do not create duplicate stream connections."""
+    """Each snapshot asks the manager to ensure one stream per station."""
     device = DeviceState(
         "SERIAL-001", "Fixture device", "FireSensor", 1, station_id="SERIAL-001"
     )
@@ -502,12 +502,8 @@ async def test_coordinator_connects_stream_once_and_disconnects_on_shutdown(
     client.get_frozen_pipe_data = AsyncMock(return_value=FrozenPipeData())
     client.get_event_history = AsyncMock(return_value=[])
     manager = MagicMock()
-    manager.connect_device = AsyncMock(return_value=True)
-    manager.wait_for_data = AsyncMock(return_value=False)
     manager.get_voltage_data.return_value = None
     manager.disconnect_all = AsyncMock()
-    manager.disconnect_all = AsyncMock()
-    manager.is_station_managed.side_effect = [False, True, True, True]
 
     with patch(
         "custom_components.whisker_ting.coordinator.WhiskerWebSocketManager",
@@ -518,8 +514,9 @@ async def test_coordinator_connects_stream_once_and_disconnects_on_shutdown(
         await coordinator._async_update_data()
         await coordinator.async_shutdown()
 
-    manager.connect_device.assert_awaited_once_with(
-        api_key="fixture-api-key", user_id=42, station_id="SERIAL-001"
+    assert (
+        manager.ensure_station.call_args_list
+        == [call(api_key="fixture-api-key", user_id=42, station_id="SERIAL-001")] * 2
     )
     manager.disconnect_all.assert_awaited_once_with()
 
@@ -740,14 +737,50 @@ async def test_coordinator_handlers_cover_absent_data_and_all_quality_metrics(
 
 
 @pytest.mark.asyncio
-async def test_coordinator_websocket_skip_empty_credentials_and_connection_error(
+async def test_coordinator_publishes_rest_while_stream_is_connecting(
     hass: HomeAssistant,
 ) -> None:
-    """Stream setup handles empty data, absent credentials, and client failure."""
+    """REST hazard snapshots stay available while live transport is pending."""
+    station = "SERIAL-001"
+    device = DeviceState(station, "Fixture device", "FireSensor", 1, station_id=station)
+    client = MagicMock(api_key="fixture-api-key", user_id=42)
+    client.get_all_device_states = AsyncMock(return_value={station: device})
+    client.get_frozen_pipe_data = AsyncMock(return_value=FrozenPipeData())
+    client.get_event_history = AsyncMock(return_value=[])
+    started = asyncio.Event()
+
+    async def connect() -> bool:
+        started.set()
+        await asyncio.Event().wait()
+        return False
+
+    socket = MagicMock(connect=AsyncMock(side_effect=connect), disconnect=AsyncMock())
+    with patch(
+        "custom_components.whisker_ting.stream.manager.WhiskerWebSocket",
+        return_value=socket,
+    ):
+        coordinator = WhiskerDataUpdateCoordinator(hass, client, MagicMock())
+        try:
+            await asyncio.wait_for(coordinator.async_refresh(), timeout=1)
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(coordinator.async_refresh(), timeout=1)
+            assert coordinator.last_update_success
+            assert coordinator.data[station].rest_health == "healthy"
+            assert not coordinator.is_realtime_available(station)
+            socket.connect.assert_awaited_once()
+        finally:
+            await coordinator.async_shutdown()
+
+    socket.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_websocket_skip_empty_credentials(
+    hass: HomeAssistant,
+) -> None:
+    """Stream setup handles empty data and absent credentials."""
     client = MagicMock(api_key=None, user_id=None)
     manager = MagicMock(
-        is_station_managed=MagicMock(return_value=False),
-        connect_device=AsyncMock(side_effect=RuntimeError("synthetic")),
         disconnect_all=AsyncMock(),
     )
     with patch(
@@ -755,17 +788,17 @@ async def test_coordinator_websocket_skip_empty_credentials_and_connection_error
         return_value=manager,
     ):
         coordinator = WhiskerDataUpdateCoordinator(hass, client, MagicMock())
-        await coordinator._connect_websocket({})
-        await coordinator._connect_websocket(
+        coordinator._connect_websocket({})
+        coordinator._connect_websocket(
             {"SERIAL": DeviceState("SERIAL", "Device", "Type", 1, station_id="s")}
         )
         client.api_key = "key"
         client.user_id = 42
-        await coordinator._connect_websocket(
+        coordinator._connect_websocket(
             {"SERIAL": DeviceState("SERIAL", "Device", "Type", 1, station_id="s")}
         )
         await coordinator.async_shutdown()
-    manager.connect_device.assert_awaited_once()
+    manager.ensure_station.assert_called_once()
 
 
 @pytest.mark.asyncio
