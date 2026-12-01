@@ -200,3 +200,66 @@ async def test_cognito_http_methods_cover_success_and_errors() -> None:
         failing = WhiskerAuth(session_with(Response(400, {"__type": code})))
         with pytest.raises(AuthenticationError, match=message):
             await getattr(failing, method)(*args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (400, {"__type": "cognito#TooManyRequestsException"}),
+        (400, {"__type": "cognito#InternalErrorException"}),
+        (400, {"__type": "cognito#ServiceUnavailableException"}),
+        (408, AssertionError("must not read the body")),
+        (429, AssertionError("must not read the body")),
+        (503, AssertionError("must not read the body")),
+    ],
+)
+async def test_cognito_temporary_failures_do_not_report_invalid_credentials(
+    status: int, payload: object
+) -> None:
+    """Cognito can signal service errors using HTTP 400 or status alone."""
+    from custom_components.whisker_ting.auth import AuthenticationUnavailableError
+
+    session = session_with(Response(status, payload))
+    with pytest.raises(AuthenticationUnavailableError, match="temporarily unavailable"):
+        await WhiskerAuth(session).refresh_tokens("fixture-refresh")
+    assert session.post.call_args.kwargs["timeout"].total == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [aiohttp.ClientConnectionError("private"), TimeoutError]
+)
+async def test_cognito_transport_failures_are_retryable(
+    error: type[Exception] | Exception,
+) -> None:
+    """Connection failures are bounded without logging transport details."""
+    from custom_components.whisker_ting.auth import AuthenticationUnavailableError
+
+    session = MagicMock()
+    session.post.side_effect = error
+    with pytest.raises(AuthenticationUnavailableError, match="Unable to reach") as err:
+        await WhiskerAuth(session).refresh_tokens("fixture-refresh")
+    assert "private" not in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_refresh_retains_replacement_token_from_response() -> None:
+    """Refresh responses may include an optional replacement token."""
+    auth = WhiskerAuth(
+        session_with(
+            Response(
+                200,
+                {
+                    "AuthenticationResult": {
+                        "AccessToken": "fixture-access",
+                        "RefreshToken": "fixture-replacement",
+                        "ExpiresIn": 600,
+                    }
+                },
+            ),
+        )
+    )
+    assert (await auth.refresh_tokens("fixture-old"))["RefreshToken"] == (
+        "fixture-replacement"
+    )

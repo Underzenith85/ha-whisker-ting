@@ -138,3 +138,55 @@ def test_cognito_error_code_rejects_sensitive_response_text() -> None:
             return {"__type": "token=secret value from response"}
 
     assert asyncio.run(auth._cognito_error_code(FakeResponse())) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover_from_401", [False, True])
+async def test_refresh_unavailable_does_not_fall_back_or_request_reauth(
+    recover_from_401: bool,
+) -> None:
+    """A transient outage preserves credentials and avoids password fallback."""
+    client = api.WhiskerApiClient(
+        object(), "user", "password", refresh_token="refresh-current"
+    )
+    fake_auth = FakeAuth(
+        refresh_error=auth.AuthenticationUnavailableError("Ting auth unavailable"),
+    )
+    client._auth = fake_auth
+    with pytest.raises(api.WhiskerConnectionError, match="Ting auth unavailable"):
+        if recover_from_401:
+            await client._renew_after_unauthorized("rejected-access")
+        else:
+            await client._ensure_token()
+    assert fake_auth.authenticate_calls == 0
+    assert client.refresh_token == "refresh-current"
+
+
+@pytest.mark.asyncio
+async def test_rotation_callback_is_called_once_and_omission_retains_token() -> None:
+    """Only a changed refresh token triggers persistence."""
+    saved: list[tuple[str, str]] = []
+
+    def record(previous: str, replacement: str) -> None:
+        saved.append((previous, replacement))
+
+    client = api.WhiskerApiClient(
+        object(),
+        "user",
+        refresh_token="refresh-current",
+        on_refresh_token_rotated=record,
+    )
+    fake_auth = FakeAuth(
+        refresh_result={
+            "AccessToken": "new-access",
+            "RefreshToken": "refresh-next",
+            "ExpiresIn": 900,
+        },
+    )
+    client._auth = fake_auth
+    assert await client._ensure_token() == "new-access"
+    assert saved == [("refresh-current", "refresh-next")]
+    fake_auth.refresh_result = {"AccessToken": "next-access", "ExpiresIn": 900}
+    assert await client._renew_after_unauthorized("new-access") == "next-access"
+    assert client.refresh_token == "refresh-next"
+    assert saved == [("refresh-current", "refresh-next")]
