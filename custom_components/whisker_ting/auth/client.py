@@ -18,6 +18,19 @@ class AuthenticationError(Exception):
     """Authentication error with a bounded, non-sensitive message."""
 
 
+class AuthenticationUnavailableError(Exception):
+    """Cognito could not complete an operation due to a temporary failure."""
+
+
+_TRANSIENT_COGNITO_CODES = frozenset(
+    {
+        "InternalErrorException",
+        "ServiceUnavailableException",
+        "TooManyRequestsException",
+    }
+)
+
+
 async def _cognito_error_code(response: aiohttp.ClientResponse) -> str | None:
     """Return Cognito's non-sensitive error code without retaining its body."""
     try:
@@ -66,7 +79,7 @@ def _authentication_tokens(value: Any, *, refresh: bool) -> RefreshTokens:
         result["IdToken"] = data["IdToken"]
     elif not refresh:
         raise AuthenticationError("Invalid Cognito authentication response")
-    if not refresh:
+    if not refresh or "RefreshToken" in data:
         result["RefreshToken"] = _required_string(
             data, "RefreshToken", "authentication"
         )
@@ -136,104 +149,103 @@ class WhiskerAuth:
             "user_attributes": user_info,
         }
 
-    async def refresh_tokens(self, refresh_token: str) -> RefreshTokens:
-        """Refresh access tokens using refresh token."""
+    async def _post(
+        self,
+        target: str,
+        payload: dict[str, Any],
+        context: str,
+        failure: str,
+        invalid_codes: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        """Keep transient Cognito failures separate from rejected credentials."""
         headers = {
             "Content-Type": "application/x-amz-json-1.1",
-            "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
+            "X-Amz-Target": f"AWSCognitoIdentityProviderService.{target}",
         }
+        try:
+            async with self._session.post(
+                COGNITO_IDP_URL,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                status = response.status
+                if status in (408, 429) or 500 <= status < 600:
+                    raise AuthenticationUnavailableError(
+                        "Ting authentication service temporarily unavailable"
+                    )
+                if status != 200:
+                    code = await _cognito_error_code(response)
+                    if code in _TRANSIENT_COGNITO_CODES:
+                        raise AuthenticationUnavailableError(
+                            "Ting authentication service temporarily unavailable"
+                        )
+                    if code in invalid_codes:
+                        raise AuthenticationError("Invalid username or password")
+                    suffix = f" ({code})" if code else ""
+                    raise AuthenticationError(f"{failure}{suffix}")
+                try:
+                    payload = await response.json(content_type=None)
+                except (aiohttp.ContentTypeError, ValueError):
+                    raise AuthenticationError(
+                        f"Invalid Cognito {context} response"
+                    ) from None
+                return _mapping(payload, context)
+        except (aiohttp.ClientError, TimeoutError):
+            raise AuthenticationUnavailableError(
+                "Unable to reach the Ting authentication service"
+            ) from None
 
-        payload = {
-            "AuthFlow": "REFRESH_TOKEN_AUTH",
-            "AuthParameters": {
-                "REFRESH_TOKEN": refresh_token,
+    async def refresh_tokens(self, refresh_token: str) -> RefreshTokens:
+        """Refresh access tokens using refresh token."""
+        result = await self._post(
+            "InitiateAuth",
+            {
+                "AuthFlow": "REFRESH_TOKEN_AUTH",
+                "AuthParameters": {"REFRESH_TOKEN": refresh_token},
+                "ClientId": COGNITO_CLIENT_ID,
             },
-            "ClientId": COGNITO_CLIENT_ID,
-        }
-
-        async with self._session.post(
-            COGNITO_IDP_URL, json=payload, headers=headers
-        ) as resp:
-            if resp.status != 200:
-                error_code = await _cognito_error_code(resp)
-                suffix = f" ({error_code})" if error_code else ""
-                raise AuthenticationError(f"Token refresh failed{suffix}")
-
-            result = _mapping(await resp.json(content_type=None), "refresh")
-            return _authentication_tokens(
-                result.get("AuthenticationResult"), refresh=True
-            )
+            "refresh",
+            "Token refresh failed",
+        )
+        return _authentication_tokens(result.get("AuthenticationResult"), refresh=True)
 
     async def _initiate_auth(self, auth_params: dict[str, str]) -> dict[str, Any]:
         """Initiate SRP authentication."""
-        headers = {
-            "Content-Type": "application/x-amz-json-1.1",
-            "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
-        }
-
-        payload = {
-            "AuthFlow": "USER_SRP_AUTH",
-            "AuthParameters": auth_params,
-            "ClientId": COGNITO_CLIENT_ID,
-        }
-
-        async with self._session.post(
-            COGNITO_IDP_URL, json=payload, headers=headers
-        ) as resp:
-            if resp.status != 200:
-                error_code = await _cognito_error_code(resp)
-                if error_code in {"UserNotFoundException", "NotAuthorizedException"}:
-                    raise AuthenticationError("Invalid username or password")
-                suffix = f" ({error_code})" if error_code else ""
-                raise AuthenticationError(f"Auth initiation failed{suffix}")
-
-            return _mapping(await resp.json(content_type=None), "initiation")
+        return await self._post(
+            "InitiateAuth",
+            {
+                "AuthFlow": "USER_SRP_AUTH",
+                "AuthParameters": auth_params,
+                "ClientId": COGNITO_CLIENT_ID,
+            },
+            "initiation",
+            "Auth initiation failed",
+            frozenset({"UserNotFoundException", "NotAuthorizedException"}),
+        )
 
     async def _respond_to_challenge(
         self, challenge_response: dict[str, str]
     ) -> dict[str, Any]:
         """Respond to password verifier challenge."""
-        headers = {
-            "Content-Type": "application/x-amz-json-1.1",
-            "X-Amz-Target": "AWSCognitoIdentityProviderService.RespondToAuthChallenge",
-        }
-
-        payload = {
-            "ChallengeName": "PASSWORD_VERIFIER",
-            "ChallengeResponses": challenge_response,
-            "ClientId": COGNITO_CLIENT_ID,
-        }
-
-        async with self._session.post(
-            COGNITO_IDP_URL, json=payload, headers=headers
-        ) as resp:
-            if resp.status != 200:
-                error_code = await _cognito_error_code(resp)
-                if error_code == "NotAuthorizedException":
-                    raise AuthenticationError("Invalid username or password")
-                suffix = f" ({error_code})" if error_code else ""
-                raise AuthenticationError(f"Challenge response failed{suffix}")
-
-            return _mapping(await resp.json(content_type=None), "challenge")
+        return await self._post(
+            "RespondToAuthChallenge",
+            {
+                "ChallengeName": "PASSWORD_VERIFIER",
+                "ChallengeResponses": challenge_response,
+                "ClientId": COGNITO_CLIENT_ID,
+            },
+            "challenge",
+            "Challenge response failed",
+            frozenset({"NotAuthorizedException"}),
+        )
 
     async def _get_user(self, access_token: str) -> list[UserAttribute]:
         """Get user attributes from Cognito."""
-        headers = {
-            "Content-Type": "application/x-amz-json-1.1",
-            "X-Amz-Target": "AWSCognitoIdentityProviderService.GetUser",
-        }
-
-        payload = {
-            "AccessToken": access_token,
-        }
-
-        async with self._session.post(
-            COGNITO_IDP_URL, json=payload, headers=headers
-        ) as resp:
-            if resp.status != 200:
-                error_code = await _cognito_error_code(resp)
-                suffix = f" ({error_code})" if error_code else ""
-                raise AuthenticationError(f"Failed to get user info{suffix}")
-
-            result = _mapping(await resp.json(content_type=None), "user")
-            return _user_attributes(result.get("UserAttributes"))
+        result = await self._post(
+            "GetUser",
+            {"AccessToken": access_token},
+            "user",
+            "Failed to get user info",
+        )
+        return _user_attributes(result.get("UserAttributes"))

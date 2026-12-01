@@ -912,3 +912,41 @@ async def test_setup_entry_connection_failures_and_migration_options(
             pytest.raises(expected),
         ):
             await async_setup_entry(hass, entry)
+
+
+@pytest.mark.asyncio
+async def test_setup_persists_rotated_refresh_token_before_a_failed_poll(hass) -> None:
+    """Do not lose a replacement token if the following REST request fails."""
+    from homeassistant.exceptions import ConfigEntryNotReady
+
+    from custom_components.whisker_ting import async_setup_entry
+    from custom_components.whisker_ting.api import WhiskerConnectionError
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Fixture account",
+        data={
+            CONF_USERNAME: "person@example.invalid",
+            CONF_REFRESH_TOKEN: "fixture-old",
+            CONF_USER_ID: 42,
+            CONF_API_KEY: "fixture-api-key",
+        },
+    )
+    entry.add_to_hass(hass)
+    constructor = MagicMock()
+
+    async def fail_after_refresh() -> None:
+        persist = constructor.call_args.kwargs["on_refresh_token_rotated"]
+        persist("fixture-old", "fixture-replacement")
+        persist("fixture-old", "fixture-stale-result")
+        raise WhiskerConnectionError("offline")
+
+    constructor.return_value.test_connection = AsyncMock(side_effect=fail_after_refresh)
+    with (
+        patch("custom_components.whisker_ting.WhiskerApiClient", constructor),
+        pytest.raises(ConfigEntryNotReady),
+    ):
+        await async_setup_entry(hass, entry)
+    assert entry.data[CONF_REFRESH_TOKEN] == "fixture-replacement"
+    assert entry.data[CONF_USER_ID] == 42
+    assert entry.data[CONF_API_KEY] == "fixture-api-key"
